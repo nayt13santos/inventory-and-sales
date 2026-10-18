@@ -556,6 +556,47 @@ async function runViewport(browser, baseUrl, vp){
     if(await page.$('.cutoff-note') || await page.$('#noteBlock') || await page.$('[data-act="cutoff-generate"]'))
       throw new Error('The duplicate cutoff note section is still present.');
   });
+  await step('Expenses and Cutoff (Own money repayment and GCash remaining)', 'cutoff', async()=>{
+    const original=await page.evaluate(()=>({state:JSON.stringify(state),queue:JSON.stringify(queue),per:cutoffPer,gx:{...gx},gastosPer}));
+    try{
+      await page.evaluate(()=>{
+        cutoffPer={start:'2026-09-16',end:'2026-09-30'};gastosPer=cutoffPer;
+        state.days={};state.expenses={};state.stockUsage={};state.cutoffInputs={};
+        for(let n=16;n<=30;n++)state.days['2026-09-'+n]={date:'2026-09-'+n,total:0,gcash:0,salary:0,closed:true};
+        state.days[cutoffPer.end]={date:cutoffPer.end,total:10000,gcash:4000,salary:0,closed:false};
+        state.cutoffInputs[periodKey(cutoffPer)]={...cutoffPer,split_amount:0};
+        state.stockItems=[{product:'Flour',unit:'bag',unit_cost:100,active:true}];
+        state.stockUsage[cutoffPer.end]=[{product:'Flour',qty:2,unit_cost:100}];
+        state.expenses={cash:{date:cutoffPer.end,category:'Supplies',amount:200,paid_from:'tin'},
+          gcash:{date:cutoffPer.end,category:'Other',amount:300,paid_from:'gcash'}};
+        queue=[];attention=[];state.window_start=cutoffPer.start;
+        gx={open:true,pick:'',amount:'',date:cutoffPer.end,paidFrom:'tin'};showTab('gastos');
+      });
+      await page.select('#gxPick','Eggs');
+      await page.keyboard.type('500');
+      await page.click('[data-act="gastos-paid"][data-paid="own"]');
+      if(!await page.evaluate(()=>document.getElementById('panel-gastos').textContent.includes('Repaid at cutoff under Major supplies.')))
+        throw new Error('Own-money selection did not explain reimbursement.');
+      await page.click('[data-act="gastos-submit"]');
+      await page.click('#tab-cutoff');
+      const result=await page.evaluate(()=>({g:cutoffGuide(cutoffPer,computeCutoff(cutoffPer)),text:$('coMoneyFlow').innerText}));
+      if(result.g.minor!==500||result.g.own.total!==500||result.g.allocations.find(l=>l.key==='major').amount!==700)
+        throw new Error('Own expense was not reclassified once: '+JSON.stringify(result.g));
+      if(!result.text.includes('GCash remaining (this cutoff)')||!result.text.includes('₱3,700'))throw new Error('GCash net balance missing.');
+      await page.click('#ownMoneyBreakdown > summary');
+      if(!await page.evaluate(()=>document.querySelector('#ownMoneyBreakdown').textContent.includes('Eggs')))
+        throw new Error('Reimbursement details omitted the saved expense.');
+      if(process.env.OCTOGO_SCREENSHOT_DIR){
+        await page.$eval('#coMoneyFlow',e=>e.scrollIntoView({block:'start'}));
+        await (await page.$('#coMoneyFlow')).screenshot({path:path.join(process.env.OCTOGO_SCREENSHOT_DIR,'cutoff-gcash-own-'+size+'.png')});
+      }
+    }finally{
+      await page.evaluate(saved=>{
+        state=JSON.parse(saved.state);queue=JSON.parse(saved.queue);cutoffPer=saved.per;gx=saved.gx;gastosPer=saved.gastosPer;
+        showTab('cutoff');
+      },original);
+    }
+  });
   // The owner edits allocation amounts, not payment statuses. The real split
   // field must keep focus while its guide updates and save through its button.
   await step('Cutoff (split updates the allocation guide)', 'cutoff', async () => {
@@ -688,7 +729,7 @@ async function main(){
     server.close();
   }
   const secs = ((Date.now() - t0) / 1000).toFixed(1);
-  const checks = VIEWPORTS.length * (TABS.reduce((n, t) => n + 1 + (t.prev ? 1 : 0), 0) + 10);
+  const checks = VIEWPORTS.length * (TABS.reduce((n, t) => n + 1 + (t.prev ? 1 : 0), 0) + 11);
   if (ok) console.log('\nPASS — ' + checks + ' screens fit the phone, no errors (' + secs + 's)');
   else console.log('\nFAIL — see the FAIL lines above (' + secs + 's)');
   process.exitCode = ok ? 0 : 1;

@@ -355,6 +355,9 @@ details > summary{cursor:pointer;font-weight:700;min-height:44px;}
 .money-row .money-value.unknown{font-size:14px;white-space:normal;max-width:42%;}
 .money-flow .hint{margin-top:7px;}
 .money-flow .ok-note{margin-top:10px;}
+.cutoff-gcash{margin-top:14px;padding:12px;background:#F0F6FF;border:1px solid #C7D9F3;border-radius:10px;}
+.money-flow .cutoff-gcash h3{margin:0 0 6px;padding:0;border:0;color:#1757A7;}
+.cutoff-gcash .money-row{font-size:15px;}
 
 /* Stock-on-hand list (More) */
 .st-item{ padding:12px 0; border-bottom:1px solid var(--line); }
@@ -725,7 +728,7 @@ body:has(#panel-gastos:not([hidden]) .expense-actions) #toast{ bottom:calc(166px
    localStorage keys: state_v1 (bootstrap mirror), queue_v1
    (mutation queue), config_v1 (API url/token/sheet link).
    ============================================================ */
-const APP_VERSION = '2.32.0';
+const APP_VERSION = '2.33.0';
 
 const store = {
   read(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } },
@@ -4626,7 +4629,7 @@ function homeSnapshot(){
   return {today,latest,day:latest?days[latest]:null,week,per,previous,prior,
     excluded:latest?excludedForPeriod({start:latest,end:latest}).total:0,
     entered:dates.filter(d=>inPeriod(d,per)).length,
-    receipts:r2(num(f.total)+num(f.excluded)),daily:r2(noteMinorVal(f)+num(f.salary)),
+    receipts:r2(num(f.total)+num(f.excluded)),daily:cutoffGuide(per,f).daily,
     partial:previewIncomplete(per),stock,low,
     debts:debts.filter(b=>b.balance>0),debtTotal:r2(debts.reduce((s,b)=>s+Math.max(0,b.balance),0)),
     credits:r2(debts.reduce((s,b)=>s+Math.max(0,-b.balance),0)),
@@ -6913,7 +6916,7 @@ function renderGastos(){
       h += '<button type="button" class="chip" data-act="gastos-paid" data-paid="' + c.key +
         '" aria-pressed="' + String(gx.paidFrom === c.key) + '">' + esc(c.key === 'tin' ? 'Tin cash' : c.key === 'own' ? 'Own money' : c.label) + '</button>';
     }
-    h += '</div></div>';
+    h += '</div>'+(gx.paidFrom==='own'?'<p class="hint" style="margin-top:8px;">Repaid at cutoff under Major supplies.</p>':'')+'</div>';
     h += '<div class="field"><label for="gxDate">Date</label>' +
       '<input class="input" type="date" id="gxDate" value="' + esc(gx.date) + '" max="' + todayStr() + '">' +
       '<p class="err" id="err-gx-date" hidden></p></div>';
@@ -7479,13 +7482,30 @@ function cutoffSourceIssues(per, f, c, r){
 /** A distribution plan, not a live-wallet or payment-status reconciliation.
  *  Daily costs and each allocation count once, using the partner note's values.
  *  Old checklists, wallet sources and cash counts cannot change the plan. */
+function cutoffOwnExpenses(per){
+  const own={minor:0,mama:0,electric:0,backlog:0,total:0,rows:[]};
+  for(const e of Object.values(asObj(state.expenses))){
+    if(!isObj(e) || !inPeriod(e.date,per) || e.paid_from!=='own')continue;
+    const category=normCategory(e.category), amount=num(e.amount);
+    const bucket=category==='Mama'?'mama':category==='Electric'?'electric':category==='Backlog'?'backlog':'minor';
+    own[bucket]+=amount;own.total+=amount;
+    own.rows.push({date:e.date,label:txt(e.item)||txt(e.backlog_ref)||category,amount});
+  }
+  for(const k of ['minor','mama','electric','backlog','total'])own[k]=r2(own[k]);
+  own.rows.sort((a,b)=>a.date.localeCompare(b.date)||a.label.localeCompare(b.label));
+  return own;
+}
 function cutoffGuide(per, f){
-  const daily = r2(noteMinorVal(f) + num(f.salary));
+  // Own-money spending is repaid at cutoff. Move its existing cost into major
+  // supplies, not a second deduction. Own-funded old debt adds a reimbursement
+  // here because it is excluded from business-funded backlog payments below.
+  const own=cutoffOwnExpenses(per), minor=r2(noteMinorVal(f)-own.minor);
+  const daily = r2(minor + num(f.salary));
   const allocations = [
-    {key:'mama',label:'Mama',amount:num(f.mama)},
-    {key:'electric',label:'Electricity',amount:num(f.electric)},
+    {key:'mama',label:'Mama',amount:r2(num(f.mama)-own.mama)},
+    {key:'electric',label:'Electricity',amount:r2(num(f.electric)-own.electric)},
     {key:'split',label:'Split',amount:num(f.split)},
-    {key:'major',label:'Major supplies',amount:noteUsedFig(f)}
+    {key:'major',label:'Major supplies',amount:r2(noteUsedFig(f)+own.total)}
   ];
   const setAside = r2(allocations.reduce((sum,l)=>sum+l.amount,0));
   const beforeBacklogs = r2(num(f.total)-daily-setAside);
@@ -7507,7 +7527,7 @@ function cutoffGuide(per, f){
   if (asArr(queue).some(affectsPlan)) issues.push('Some amounts are still waiting to sync.');
   if (asArr(attention).some(affectsPlan)) issues.push('An entry needs attention under More.');
   if (pendingSplit(per)) issues.push('Save the split to confirm this plan.');
-  return {receipts:r2(num(f.total)+num(f.excluded)),daily,
+  return {receipts:r2(num(f.total)+num(f.excluded)),daily,minor,own,
     afterDaily:r2(num(f.total)+num(f.excluded)-daily),available:r2(num(f.total)-daily),
     reserved:num(f.excluded),allocations,setAside,beforeBacklogs,backlogUsed,backlogOwn:backlog.own,
     remaining:issues.length ? null : r2(beforeBacklogs-backlogUsed),issues};
@@ -7519,23 +7539,44 @@ function cutoffGuideHTML(per, f){
     (value===null?'Incomplete':value)+'</span></div>';
   const deduct=v=>(v<0?'+':'−')+peso(Math.abs(v));
   const kept=asArr(f.excludedLines).map(l=>txt(l.label)).filter(Boolean).join(', ') || 'Excluded sales';
+  const gcashPaid=r2(Object.values(asObj(state.expenses)).reduce((sum,e)=>sum+
+    (isObj(e)&&inPeriod(e.date,per)&&e.paid_from==='gcash'?num(e.amount):0),0));
+  const gcashLeft=r2(num(f.gcash)-gcashPaid), shared=cutoffBacklogPayments(per).shared;
+  // Blank-source Mama/Electric rows are allocation amounts, not proof of an
+  // outgoing payment. Only unassigned expense/debt payments qualify here.
+  const unknown=r2(Object.values(asObj(state.expenses)).reduce((sum,e)=>sum+
+    (isObj(e)&&inPeriod(e.date,per)&&!txt(e.paid_from)&&!['Mama','Electric'].includes(normCategory(e.category))?num(e.amount):0),0));
   let h='<div class="money-flow"><h2>Where the money goes</h2>'+
     '<p class="hint">Your guide for dividing the cash + GCash. No need to mark these amounts as paid.</p>'+
     row('Total received',peso(g.receipts),'total')+
-    row('Cash received',peso(num(f.cash)+g.reserved))+row('GCash received',peso(f.gcash))+
+    row('Cash received',peso(num(f.cash)+g.reserved))+
+    '<section class="cutoff-gcash" aria-label="GCash after expenses"><h3>GCash after expenses</h3>'+
+    row('GCash received',peso(f.gcash))+row('Expenses paid from GCash',deduct(gcashPaid))+
+    row(gcashLeft<0?'GCash shortfall (this cutoff)':shared?'GCash before mixed payments':unknown?'GCash before unassigned payments':'GCash remaining (this cutoff)',peso(Math.abs(gcashLeft)),'subtotal')+
+    '<p class="hint">This cutoff only, not your full GCash wallet. These payments are already counted in the guide.</p>'+
+    (shared?'<p class="hint">'+esc(peso(shared))+' was paid from mixed cash + GCash. Its GCash portion was not recorded, so the actual GCash remaining cannot be worked out yet.</p>':'')+
+    (unknown?'<p class="hint">'+esc(peso(unknown))+' has no payment source recorded. Any GCash payments in that amount are not deducted here.</p>':'')+
+    '</section>'+
     '<h3>Daily expenses recorded</h3>'+
-    row('Supplies (minor)',deduct(noteMinorVal(f)))+row('Salary',deduct(num(f.salary)))+
+    row('Supplies (minor)',deduct(g.minor))+row('Salary',deduct(num(f.salary)))+
     row('Total daily expenses',deduct(g.daily),'subtotal')+
     row('After daily expenses',peso(g.afterDaily),'subtotal');
   if(g.reserved) h+=row(kept+' kept separate',deduct(g.reserved));
   h+=row('Amount to divide',peso(g.available),'subtotal total')+'<h3>Set aside for</h3>';
   for(const l of g.allocations) h+=row(l.label,
     l.key==='major' && (asArr(f.suppliesUsedUnpriced).length || asArr(f.suppliesUsedRows).some(r=>r.cost===null)) ? null : peso(l.amount),'',
-    l.key==='split' ? peso(num(f.perPartner))+' each' : l.key==='major' ? 'Based on stock opened this cutoff' : '');
+    l.key==='split' ? peso(num(f.perPartner))+' each' : l.key==='major' ?
+      (g.own.total?peso(noteUsedFig(f))+' stock opened + '+peso(g.own.total)+' to repay Own money':'Based on stock opened this cutoff') : '');
+  if(g.own.rows.length){
+    h+='<details class="check-detail" id="ownMoneyBreakdown"><summary>Own money to repay · '+peso(g.own.total)+'</summary>'+
+      '<p class="hint">Included in Major supplies above. These expenses did not come out of the shop’s cash or GCash.</p>';
+    for(const e of g.own.rows)h+=row(e.label,peso(e.amount),'',fmtShort(e.date));
+    h+='</details>';
+  }
   h+=row('Total to set aside',g.issues.some(s=>s.includes('stock costs'))?null:peso(g.setAside),'subtotal')+
     row('Left after setting aside',g.remaining===null?null:peso(g.beforeBacklogs),'subtotal');
   if(g.backlogUsed) h+=row('Backlog payments recorded',deduct(g.backlogUsed));
-  if(g.backlogOwn) h+='<p class="hint">'+esc(peso(g.backlogOwn))+' in backlog payments came from personal money.</p>';
+  if(g.backlogOwn) h+='<p class="hint">'+esc(peso(g.backlogOwn))+' in personally paid backlogs is included in the Own money reimbursement above.</p>';
   h+=row(g.remaining!==null && g.remaining<0?'Shortfall in this plan':'Left to assign',
     g.remaining===null?null:peso(Math.abs(g.remaining)),'final'+(g.remaining!==null&&g.remaining<0?' negative':''));
   if(g.issues.length) h+='<ul class="check-issues">'+g.issues.map(s=>'<li>'+esc(s)+'</li>').join('')+'</ul>';
@@ -7829,7 +7870,7 @@ function renderCutoff(){
     // became "Supplies (minor)" and this figure became "Supplies (major)". The
     // sentence has to name the rows that are actually on screen, or it sends him
     // looking for a line that no longer exists.
-    h += '<p class="hint" style="margin-top:8px;">Stock opened, valued at its saved unit cost. This is the major supplies amount in the guide above.</p>' +
+    h += '<p class="hint" style="margin-top:8px;">Stock opened, valued at its saved unit cost. Major supplies also includes any Own money expenses to repay, listed in the guide above.</p>' +
     '</div>';
   } else {
     h += '<p class="hint" style="padding-top:8px;">Nothing logged as opened this cutoff.</p>';

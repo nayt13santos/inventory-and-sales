@@ -10,6 +10,12 @@ Locale: Philippines. Timezone **Asia/Manila** everywhere. Currency PHP. Dates ar
 
 ## Business rules (verified against owner's real cutoff notes)
 
+### v2.33.0 — GCash after expenses and Own money reimbursement
+
+Owner, 2026-10-18: wants to see GCash remaining after expenses paid through it; expenses paid from Own money are reimbursed at cutoff under Major supplies. The live allocation guide now shows GCash received, all recorded GCash payments (including backlogs), and the cutoff's net GCash. Receipts already include cash/GCash transfers. This is a period movement balance, not a full wallet balance with opening funds. Mixed cash+GCash backlog payments and unassigned expense payments are explicitly excluded from an exact wallet claim; blank-source Mama/Electric allocations are not treated as missing outgoing payments.
+
+Own-money expenses are moved out of minor expenses (or their original Mama/Electric allocation) into Major supplies, alongside the stock-opened value. Every Own-money expense is listed in a folded reimbursement breakdown. Own-funded backlog payments also become a reimbursement allocation; they are not deducted again as business-funded backlog payments. No payment-status checklist is needed. Home daily expenses and the backlog payment suggestion use the same revised guide. This reads existing expenses by their recorded source and cutoff date; it creates no payment or expense and changes no saved balances or stock costs. The old archived-note/checklist calculation APIs remain for compatibility; the visible guide is the distribution view. App/cache2.33.0; API2.32.0 unchanged.
+
 ### v2.32.0 — phone notifications for low stock
 
 Each phone opts in under **More → Stock notifications**, also linked from Home's Stock to watch. Android uses a supporting browser; iPhone requires the installed Home Screen app. Permission is requested only from the Turn on button. Test and Turn off controls affect only this device. Blocked permission and unsupported browsers have explicit instructions.

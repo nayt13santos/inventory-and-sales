@@ -126,15 +126,103 @@ test('payment statuses, cash counts and payment sources cannot change allocation
     assert.deepEqual(a.cutoffGuide(per,f),baseline,status);
   }
 });
-test('the guide counts business backlog payments once and keeps personal funding separate',()=>{
+test('the guide counts business backlog payments once and reserves own-funded reimbursements in major supplies',()=>{
   for(const source of ['cutoff','tin','gcash','','own']){
     const {a,f}=fixture();
     a.applyLocalExpense({entryId:'guide-debt',date:per.end,category:'Backlog',backlogRef:'Debt',amount:4103,paidFrom:source});
     const g=a.cutoffGuide(per,f);
-    assert.equal(g.remaining,source==='own'?4103:0,source);
-    assert.equal(g.setAside,13830);
-    assert.equal(a.backlogPayable(f,5000,g.remaining),source==='own'?4103:'');
+    assert.equal(g.remaining,0,source);
+    assert.equal(g.setAside,source==='own'?17933:13830);
+    assert.equal(g.backlogUsed,source==='own'?0:4103);
+    assert.equal(a.backlogPayable(f,5000,g.remaining),'');
   }
+});
+function reimbursementFixture(){
+  const a=app();
+  a.state.days[per.end]={date:per.end,total:10000,gcash:4000,salary:0};
+  a.state.cutoffInputs[key]={...per,split_amount:0};
+  a.state.stockItems=[{product:'Flour',unit:'bag',unit_cost:100,active:true}];
+  a.state.stockUsage[per.end]=[{product:'Flour',qty:2,unit_cost:100}];
+  for(const [id,category,amount,source] of [
+    ['cash','Supplies',200,'tin'],['gcash','Other',300,'gcash'],
+    ['own-other','Other',500,'own'],['own-octopus','Octopus',150,'own'],['own-supplies','Supplies',250,'own']
+  ])a.applyLocalExpense({entryId:id,date:per.end,category,item:id,amount,paidFrom:source});
+  return a;
+}
+test('own-funded expenses move from minor to major without changing the total deducted or saved records',()=>{
+  const a=reimbursementFixture(),before=JSON.stringify(a.state),f=a.computeCutoff(per),g=a.cutoffGuide(per,f);
+  assert.equal(g.minor,500);assert.equal(g.daily,500);assert.equal(g.afterDaily,9500);
+  assert.equal(g.own.total,900);assert.equal(g.own.rows.length,3);
+  assert.equal(g.allocations.find(l=>l.key==='major').amount,1100);
+  assert.equal(g.setAside,1100);assert.equal(g.remaining,8400);
+  assert.equal(g.remaining,f.remaining,'ordinary own expenses are reclassified, never deducted twice');
+  assert.equal(g.daily+g.setAside+g.backlogUsed+g.remaining,f.total);
+  const h=a.cutoffGuideHTML(per,f);
+  assert.match(h,/Supplies \(minor\)<\/span><span class="money-value">−₱500/);
+  assert.match(h,/₱200 stock opened \+ ₱900 to repay Own money/);
+  assert.match(h,/Own money to repay · ₱900/);
+  assert.equal(JSON.stringify(a.state),before);
+});
+test('own-funded Mama, electricity and backlog payments are reimbursed once under major supplies',()=>{
+  const a=reimbursementFixture();
+  for(const [id,category,amount] of [['mama','Mama',60],['electric','Electric',40],['debt','Backlog',125]])
+    a.applyLocalExpense({entryId:id,date:per.end,category,amount,paidFrom:'own',backlogRef:category==='Backlog'?'Debt':''});
+  const f=a.computeCutoff(per),g=a.cutoffGuide(per,f);
+  assert.equal(g.own.total,1125);assert.equal(g.allocations.find(l=>l.key==='major').amount,1325);
+  assert.equal(g.allocations.find(l=>l.key==='mama').amount,0);
+  assert.equal(g.allocations.find(l=>l.key==='electric').amount,0);
+  assert.equal(g.backlogOwn,125);assert.equal(g.backlogUsed,0);assert.equal(g.remaining,8175);
+  assert.equal(g.daily+g.setAside+g.backlogUsed+g.remaining,f.total);
+});
+test('own-money classification respects cutoff dates, cents, upserts and source corrections',()=>{
+  const a=reimbursementFixture();
+  a.applyLocalExpense({entryId:'other-period',date:'2026-10-01',category:'Other',amount:9999,paidFrom:'own'});
+  const p={entryId:'own-other',date:per.end,category:'Other',amount:500.25,paidFrom:'own'};
+  a.applyLocalExpense(p);a.applyLocalExpense(p);
+  const read=()=>a.cutoffGuide(per,a.computeCutoff(per));
+  const g=read();assert.equal(g.own.total,900.25);assert.equal(g.remaining,8399.75);
+  a.applyLocalExpense({...p,paidFrom:'gcash'});
+  const changed=read();assert.equal(changed.own.total,400);assert.equal(changed.minor,1000.25);
+  assert.equal(changed.remaining,g.remaining);
+  delete a.state.expenses['own-other'];
+  assert.equal(read().remaining,8900);
+});
+test('the visible GCash breakdown deducts only GCash expenses including backlogs, not own money or allocations',()=>{
+  const a=reimbursementFixture();
+  a.applyLocalExpense({entryId:'gc-debt',date:per.end,category:'Backlog',backlogRef:'Debt',amount:50,paidFrom:'gcash'});
+  a.applyLocalExpense({entryId:'gc-outside',date:'2026-10-01',category:'Other',amount:9999,paidFrom:'gcash'});
+  const h=a.cutoffGuideHTML(per,a.computeCutoff(per));
+  assert.match(h,/GCash received<\/span><span class="money-value">₱4,000/);
+  assert.match(h,/Expenses paid from GCash<\/span><span class="money-value">−₱350/);
+  assert.match(h,/GCash remaining \(this cutoff\)<\/span><span class="money-value">₱3,650/);
+  assert.match(h,/not your full GCash wallet/);
+  a.state.days[per.end].gcash=5000; // Receipts already include cash-to-GCash transfers.
+  assert.match(a.cutoffGuideHTML(per,a.computeCutoff(per)),/GCash remaining \(this cutoff\)<\/span><span class="money-value">₱4,650/);
+});
+test('GCash shows zero expenses explicitly and identifies mixed, unknown and short balances honestly',()=>{
+  const a=app();a.state.days[per.end]={date:per.end,total:1000,gcash:500,salary:0};
+  const read=()=>a.cutoffGuideHTML(per,a.computeCutoff(per));
+  a.applyLocalExpense({entryId:'planned-mama',date:per.end,category:'Mama',amount:500});
+  a.applyLocalExpense({entryId:'planned-electric',date:per.end,category:'Electric',amount:500});
+  assert.doesNotMatch(read(),/no payment source recorded/,'unpaid fixed allocations are not missing outgoing payments');
+  assert.match(read(),/Expenses paid from GCash<\/span><span class="money-value">−₱0/);
+  assert.match(read(),/GCash remaining \(this cutoff\)<\/span><span class="money-value">₱500/);
+  a.applyLocalExpense({entryId:'mixed',date:per.end,category:'Backlog',backlogRef:'Debt',amount:100,paidFrom:'cutoff'});
+  assert.match(read(),/GCash before mixed payments/);assert.doesNotMatch(read(),/GCash remaining \(this cutoff\)/);
+  assert.match(read(),/actual GCash remaining cannot be worked out yet/);
+  delete a.state.expenses.mixed;
+  a.applyLocalExpense({entryId:'unknown',date:per.end,category:'Other',amount:70});
+  assert.match(read(),/₱70 has no payment source recorded/);
+  assert.match(read(),/GCash before unassigned payments/);
+  a.applyLocalExpense({entryId:'overspent',date:per.end,category:'Other',amount:600,paidFrom:'gcash'});
+  assert.match(read(),/GCash shortfall \(this cutoff\)<\/span><span class="money-value">₱100/);
+});
+test('Home daily expenses use the same own-money reimbursement classification as Cutoff',()=>{
+  const a=app(),date=a.todayStr();
+  a.state.days[date]={date,total:1000,gcash:250,salary:0};
+  a.applyLocalExpense({entryId:'home-own',date,category:'Other',amount:100,paidFrom:'own'});
+  a.applyLocalExpense({entryId:'home-cash',date,category:'Supplies',amount:40,paidFrom:'tin'});
+  assert.equal(a.homeSnapshot().daily,40);
 });
 test('the guide still flags incomplete financial records and preserves a shortfall',()=>{
   for(const mode of ['stock','expense','rejected','split']){

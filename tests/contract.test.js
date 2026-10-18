@@ -5318,7 +5318,7 @@ test('SOURCE PIN: the Cutoff card separates opened from paid, and a negative exp
     'it stays away when nothing has been opened');
   // v2.30.3: the note box is gone; valuation points to the one guide above.
   assert.match(card, /Stock opened, valued at its saved unit cost/);
-  assert.match(card, /major supplies amount in the guide above/);
+  assert.match(card, /Major supplies also includes any Own money expenses to repay/);
   assert.ok(!/It is not the “Supplies” line below/.test(card),
     'and it no longer points at a label the total card stopped printing');
   assert.ok(!/Nothing here is added to any total/.test(card),

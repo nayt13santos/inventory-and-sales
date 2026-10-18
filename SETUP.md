@@ -176,7 +176,7 @@ Nothing to do — the app updates itself. When a new version is published, the n
 
 It deliberately **waits** if Mama is mid-entry: a half-typed day is never interrupted, and the update applies after she saves or the next time the app is opened. Nothing queued is ever lost across an update.
 
-To confirm which version a phone is on: **More → About**. Current release: **app 2.32.0**, **script 2.32.0**. The app opens on the Home dashboard. The separate photo reader remains at 2.29.0.
+To confirm which version a phone is on: **More → About**. Current release: **app 2.33.0**, **script 2.32.0**. Cutoff shows **GCash after expenses** near the top and includes **Own money to repay** within Major supplies. The app opens on the Home dashboard. The separate photo reader remains at 2.29.0.
 
 ### Low-stock phone notifications
 
@@ -190,7 +190,7 @@ One-time backend setup: after pushing `Push.gs` and `PushCrypto.gs`, the owner m
 
 The app has **two halves that must be updated separately** — the script in the sheet, and the files on the web host. A change to one usually needs the other, so do both. Takes about 5 minutes.
 
-Current versions: **script 2.32.0**, **app 2.32.0**. You can check what each phone is actually running under **More → About**.
+Current versions: **script 2.32.0**, **app 2.33.0**. You can check what each phone is actually running under **More → About**.
 
 ### 1. Update the script (in the sheet)
 
