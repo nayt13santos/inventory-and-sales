@@ -728,7 +728,7 @@ body:has(#panel-gastos:not([hidden]) .expense-actions) #toast{ bottom:calc(166px
    localStorage keys: state_v1 (bootstrap mirror), queue_v1
    (mutation queue), config_v1 (API url/token/sheet link).
    ============================================================ */
-const APP_VERSION = '2.33.0';
+const APP_VERSION = '2.34.0';
 
 const store = {
   read(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } },
@@ -1086,8 +1086,19 @@ function normStockCount(s, key){
     date, product: txt(s.product),
     counted_qty: num(pick(s, 'counted_qty', 'countedQty')),
     entry_id: txt(pick(s, 'entry_id', 'entryId')),
-    updated_at: txt(pick(s, 'updated_at', 'updatedAt'))
+    updated_at: txt(pick(s, 'updated_at', 'updatedAt')),
+    // What the server measured this count's correction against (v2.34.0).
+    // Kept '' when absent — blank is never zero — and only these three.
+    ref_date: isDateStr(pick(s, 'ref_date', 'refDate')) ? txt(pick(s, 'ref_date', 'refDate')) : '',
+    expected_qty: numOrBlank(pick(s, 'expected_qty', 'expectedQty')),
+    expected_before: numOrBlank(pick(s, 'expected_before', 'expectedBefore'))
   };
+}
+/** A number, or '' for blank / missing / not a number (never 0 by default). */
+function numOrBlank(v){
+  if (v === '' || v == null) return '';
+  const n = Number(v);
+  return isFinite(n) ? n : '';
 }
 // CutoffInputs — the ENTERED split for one period. Period-keyed, not date-keyed,
 // so the phone can pre-fill and preview it offline.
@@ -2201,12 +2212,26 @@ function computeCutoff(per){
       else acc.anyUnpriced = true;
     }
   }
+  /* COUNT CORRECTIONS (v2.34.0), exactly as Code.gs adds them: the gap a count
+     found between what the app expected and what was on the shelf, dated in
+     this period, at the unit cost on file. + adds, − takes off. */
+  for (const k of countCorrectionsIn(per)){
+    const name = txt(k.product);
+    const acc = usedRows[name] || (usedRows[name] = { qty: 0, cost: 0, anyUnpriced: false });
+    acc.qty += k.qty;
+    acc.corrected = r2(num(acc.corrected) + k.qty);
+    const uc = costOnFile(name);
+    if (usableCostVal(uc)){ acc.cost += k.qty * num(uc); usedCost += k.qty * num(uc); }
+    else acc.anyUnpriced = true;
+  }
   const usedList = [];
   for (const name in usedRows){
     const acc = usedRows[name];
     const it = asArr(state.stockItems).find(x => isObj(x) && txt(x.product).toLowerCase() === name.toLowerCase());
     if (acc.anyUnpriced) usedUnpriced.push(name);
     usedList.push({ product: name, qty: r2(acc.qty), unit: txt(isObj(it) ? it.unit : ''),
+                    // The part of qty a count correction contributed (v2.34.0).
+                    corrected: r2(num(acc.corrected)),
                     // null only when NOTHING of it could be priced; a partly
                     // priced product shows what is known and is also named above.
                     cost: (acc.anyUnpriced && acc.cost === 0) ? null : r2(acc.cost) });
@@ -2874,6 +2899,155 @@ function stockStatusOf(it){
 }
 /** Every active product with its computed figures, in sheet order. */
 function stockStatusList(){ return activeStockItems().map(stockStatusOf); }
+
+/* ============================================================
+   A COUNT CORRECTION IS SUPPLIES USED (v2.34.0) — the phone's half of
+   countCorrections in Code.gs, and it must agree with it to the centavo.
+
+   Owner, 2026-12-16: "when i corrected the amount, it should add up to the used
+   supplies, i dont want it to just vanish."
+
+       expected   = previous count + delivered after it − logged as opened after
+                    it, up to and including the count's own day
+       correction = expected − counted    (+ adds to Supplies used, − takes off)
+
+   One count per day: a newer count for a date replaces that date's earlier
+   ones. Only counts dated on or after COUNT_CORRECTION_FROM correct anything.
+
+   WHERE THE REFERENCE COMES FROM, in order:
+     1. the previous count on this phone, when it is inside the window this
+        phone holds (or there is no window: demo) — summed from its own rows;
+     2. the server's expected_before on the count row: the reference plus the
+        movements BEFORE window_start, which this phone then finishes with its
+        own rows — so a local correction still moves it at once;
+     3. the server's expected_qty on the row (a range-loaded older count);
+     4. a count not yet synced: the server's baseline for the product, with
+        the pre-window parts it ships (delivered_before / used_before);
+     5. a dated opening figure on the stock item.
+   Nothing to compare against corrects nothing: blank is never zero.
+   ============================================================ */
+// `let` only so the tests can move it under their fixed clock; nothing in the
+// app ever reassigns it.
+let COUNT_CORRECTION_FROM = '2026-12-16';
+
+/** One count per day for a product (the latest by updated_at), newest first. */
+function effectiveCountsFor(product){
+  const best = Object.create(null);
+  const byDate = asObj(state.stockCounts);
+  for (const d in byDate){
+    for (const r of asArr(byDate[d])){
+      const c = asObj(r);
+      if (txt(c.product) !== txt(product) || !isDateStr(c.date)) continue;
+      const cur = best[c.date];
+      if (!cur || txt(c.updated_at) >= txt(cur.updated_at)) best[c.date] = c;
+    }
+  }
+  return Object.keys(best).sort().reverse().map(d => best[d]);
+}
+
+/** The phone's own movements of a product over (fromDate, toDate], counting
+ *  only rows dated on or after `floor` ('' = every row). Deliveries add, both
+ *  doors; logged usage subtracts. */
+function stockMovement(product, fromDate, toDate, floor){
+  const ok = d => isDateStr(d) && d > fromDate && d <= toDate && (!floor || d >= floor);
+  let q = 0;
+  const exps = asObj(state.expenses);
+  for (const id in exps){
+    const e = asObj(exps[id]);
+    if (txt(e.stock_product) === txt(product) && ok(txt(e.date))) q += num(e.stock_qty);
+  }
+  const dels = asObj(state.stockDeliveries);
+  for (const d in dels){
+    if (!ok(d)) continue;
+    for (const r of asArr(dels[d])) if (txt(asObj(r).product) === txt(product)) q += num(asObj(r).qty);
+  }
+  const usage = asObj(state.stockUsage);
+  for (const d in usage){
+    if (!ok(d)) continue;
+    for (const r of asArr(usage[d])) if (txt(asObj(r).product) === txt(product)) q -= num(asObj(r).qty);
+  }
+  return q;
+}
+
+/** Every correction this phone can establish for one product, oldest first:
+ *  { date, product, ref_date, expected, counted, qty }. */
+function countCorrectionsFor(product){
+  const eff = effectiveCountsFor(product).slice().reverse();   // oldest first
+  const win = txt(asObj(state).window_start);
+  const it = asObj(asArr(state.stockItems).find(x => isObj(x) && txt(x.product) === txt(product)));
+  const out = [];
+  eff.forEach((c, i) => {
+    const date = txt(c.date);
+    if (date < COUNT_CORRECTION_FROM) return;
+    let expected = null, refDate = '';
+    const prev = i > 0 ? eff[i - 1] : null;
+    const hasNum = v => !(v === '' || v == null) && isFinite(Number(v));
+    if (prev && (!win || txt(prev.date) >= win)){
+      refDate = txt(prev.date);
+      expected = num(prev.counted_qty) + stockMovement(product, refDate, date, '');
+    } else if (win && hasNum(c.expected_before) && isDateStr(c.ref_date) && txt(c.ref_date) < win){
+      refDate = txt(c.ref_date);
+      expected = num(c.expected_before) + stockMovement(product, refDate, date, win);
+    } else if (hasNum(c.expected_qty) && isDateStr(c.ref_date)){
+      refDate = txt(c.ref_date);
+      expected = num(c.expected_qty);
+    } else if (isDateStr(it.baseline_date) && txt(it.baseline_date) < date &&
+               (!prev || txt(it.baseline_date) >= txt(prev.date))){
+      // Not synced yet: the server's baseline is the count before this one.
+      refDate = txt(it.baseline_date);
+      const pre = (win && refDate < win);
+      expected = num(it.baseline_qty) +
+        (pre ? num(it.delivered_before) - num(it.used_before) : 0) +
+        stockMovement(product, refDate, date, pre ? win : '');
+    } else if (!prev && isDateStr(it.opening_date) && txt(it.opening_date) < date &&
+               (!win || txt(it.opening_date) >= win)){
+      refDate = txt(it.opening_date);
+      expected = num(it.opening_qty) + stockMovement(product, refDate, date, '');
+    }
+    if (expected === null) return;
+    expected = r2(expected);
+    out.push({ date, product: txt(product), ref_date: refDate, expected,
+               counted: r2(num(c.counted_qty)), qty: r2(expected - num(c.counted_qty)) });
+  });
+  return out;
+}
+
+/** Every product's corrections dated inside a period. */
+function countCorrectionsIn(per){
+  const out = [];
+  const seen = Object.create(null);
+  const names = [];
+  // The stock list only — the server walks the same list, so a count for a
+  // product no longer on it corrects nothing on either side.
+  for (const it of asArr(state.stockItems)) if (isObj(it) && txt(it.product)) names.push(txt(it.product));
+  for (const n of names){
+    if (seen[n]) continue;
+    seen[n] = true;
+    for (const k of countCorrectionsFor(n)) if (inPeriod(k.date, per) && k.qty) out.push(k);
+  }
+  return out;
+}
+
+/** The one line under a product about its latest count's correction, or ''. */
+function countCorrectionText(product){
+  const all = countCorrectionsFor(product);
+  if (!all.length) return '';
+  const k = all[all.length - 1];
+  const latest = effectiveCountsFor(product)[0];
+  if (!latest || txt(latest.date) !== k.date) return '';
+  const it = asObj(asArr(state.stockItems).find(x => isObj(x) && txt(x.product) === txt(product)));
+  const unit = txt(it.unit);
+  const uc = it.unit_cost;
+  const priced = !(uc === '' || uc == null) && num(uc) > 0;
+  const head = 'Your count on ' + fmtShort(k.date) + ': ' + qtyWithUnit(k.counted, unit) +
+    ', the app expected ' + qtyWithUnit(k.expected, unit) + '.';
+  if (!k.qty) return head + ' They match, so Supplies used is unchanged.';
+  const amt = qtyWithUnit(Math.abs(k.qty), unit);
+  const money = priced ? ' (' + peso(Math.abs(k.qty) * num(uc)) + ')' : '';
+  return head + (k.qty > 0
+    ? ' The missing ' + amt + money + ' is added to Supplies used for that cutoff.'
+    : ' The extra ' + amt + money + ' was logged as opened but was not, so it comes off Supplies used for that cutoff.');
+}
 /** The unit a product is opened in ("gallon"), whatever list it is on. */
 function stockUnitOf(product){
   const it = asArr(state.stockItems).find(x => isObj(x) && x.product === txt(product));
@@ -2986,34 +3160,20 @@ function countsFor(product){
   return out;
 }
 
-/** Two counts on the SAME DAY that disagree (v2.14.2). His live sheet has
- *  Bonito counted 2 and then 0 on 2026-08-31, seconds apart. The app takes the
- *  later one — deterministic and correct — but it said nothing, so a figure
- *  built on the 0 looked unexplained. A disagreement this app resolves by rule
- *  is a disagreement it should name. '' when there is none. */
-function sameDayCountClash(product){
-  const counts = countsFor(product);
-  if (counts.length < 2) return '';
-  const newest = counts[0];
-  const alsoToday = counts.filter(c => c.date === newest.date);
-  // No length guard: a single count yields one distinct value, and the check
-  // below already answers that. An untested guard is worse than no guard.
-  const values = [];
-  for (const c of alsoToday){ if (values.indexOf(c.qty) === -1) values.push(c.qty); }
-  if (values.length < 2) return '';   // the same figure twice is not a disagreement
-  const unit = txt((asArr(state.stockItems).find(x => isObj(x) && txt(x.product) === txt(product)) || {}).unit);
-  return 'There are ' + alsoToday.length + ' counts for ' + fmtShort(newest.date) + ' that do not agree (' +
-    values.map(v => qtyWithUnit(v, unit)).join(' and ') + '). The one entered LAST is the one used — ' +
-    qtyWithUnit(newest.qty, unit) + '. If that is wrong, count it again.';
-}
+/* Two counts on the SAME DAY used to be named as a disagreement (v2.14.2,
+   sameDayCountClash). Retired in v2.34.0 at the owner's word: the newer count
+   for a day REPLACES that day's earlier ones, so re-counting settles it and
+   there is nothing left to warn about. */
 
 /** What was used between a product's two most recent counts. null when there
  *  are not two, or when the span is outside what this phone holds. */
 function usedBetweenCounts(product){
-  const counts = countsFor(product);
+  // One count per day (v2.34.0): a newer count for a date replaces the older
+  // ones, so the span runs between the last two DAYS that were counted.
+  const counts = effectiveCountsFor(product)
+    .map(c => ({ date: txt(c.date), qty: num(c.counted_qty), updated_at: txt(c.updated_at) }));
   if (counts.length < 2) return null;
   const later = counts[0], earlier = counts[1];
-  if (later.date === earlier.date) return null;   // two counts on one day say nothing about a span
   // The phone's own rows only reach back to window_start. A span that starts
   // before that cannot be measured here, and saying so is the only honest answer.
   const win = txt(asObj(state).window_start);
@@ -7857,8 +8017,12 @@ function renderCutoff(){
           'the quantities below are real, the money is not worked out at all. Set the cost of one unit of each ' +
           'under More → Maintenance and this fills in by itself.</p>');
     for (const r of asArr(f.suppliesUsedRows)){
+      // A count correction inside the figure is named, so the quantity adds up.
+      const corr = num(r.corrected);
       h += '<div class="co-row"><span>' + esc(r.product) +
-        ' <span class="hint">(' + esc(qtyWithUnit(r.qty, r.unit)) + ')</span></span>' +
+        ' <span class="hint">(' + esc(qtyWithUnit(r.qty, r.unit)) +
+        (corr ? ', ' + (corr > 0 ? '+' : '−') + esc(qtyWithUnit(Math.abs(corr), r.unit)) + ' from a count' : '') +
+        ')</span></span>' +
         '<span class="v">' + (r.cost === null ? '—' : peso(r.cost)) + '</span></div>';
     }
     if (asArr(f.suppliesUsedUnpriced).length){
@@ -7988,8 +8152,12 @@ function stockCutoffHTML(per){
       }
     }
     const opening = openingCountFor(product, per);
-    if (arrived || opened || counted || (opening && opening.qty !== 0)){
-      rows.push({ product, unit: txt(asObj(it).unit), arrived, opened, counted, opening });
+    // What this cutoff's counts corrected (v2.34.0) — part of Supplies used.
+    let corrected = 0;
+    for (const k of countCorrectionsFor(product)) if (inPeriod(k.date, per)) corrected += k.qty;
+    corrected = r2(corrected);
+    if (arrived || opened || counted || corrected || (opening && opening.qty !== 0)){
+      rows.push({ product, unit: txt(asObj(it).unit), arrived, opened, counted, opening, corrected });
     }
   }
   if (!rows.length) return '';
@@ -8003,6 +8171,8 @@ function stockCutoffHTML(per){
     if (r.opening) bits.push(qtyWithUnit(r.opening.qty, r.unit) + ' at the start');
     if (r.arrived) bits.push(qtyWithUnit(r.arrived, r.unit) + ' came in');
     if (r.opened) bits.push(qtyWithUnit(r.opened, r.unit) + ' opened');
+    if (r.corrected > 0) bits.push(qtyWithUnit(r.corrected, r.unit) + ' more used, found by a count');
+    if (r.corrected < 0) bits.push(qtyWithUnit(-r.corrected, r.unit) + ' less used, found by a count');
     // NOT a `.co-row .v` (v2.22.1). That column is white-space:nowrap, built for
     // "₱1,200" — and this is a sentence. With v2.21.0's "at the start" it ran to
     // ~390px, wider than a phone, and the card pushed the LAYOUT viewport past
@@ -8875,16 +9045,20 @@ function stockOnHandHTML(){
       (s.on_hand < 0
         ? '<div class="st-sub" style="color:var(--alert);">Below zero: more is logged as opened than the count and the deliveries can account for. ' +
           'A delivery dated ON the count day is left out on purpose — a count is an end-of-day figure — so check those dates first. ' +
-          'Correcting the count hides the difference rather than explaining it.</div>'
+          'Count what is on the shelf: the difference goes into Supplies used, it does not vanish.</div>'
         : '') +
-      // Two counts on one day that disagree — named, not silently resolved.
-      (sameDayCountClash(s.product)
-        ? '<div class="st-sub" style="color:var(--alert);">' + esc(sameDayCountClash(s.product)) + '</div>'
-        : '') +
-      // What was used between the last two counts — measured, not remembered.
-      (usedBetweenText(s.product)
-        ? '<div class="st-sub">' + esc(usedBetweenText(s.product)) + '</div>'
-        : '') +
+      // TWO COUNTS ON ONE DAY NO LONGER WARN (v2.34.0). Owner, 2026-12-16: "its
+      // corrected now, i need to clear up those warnings". The newer count for a
+      // day replaces that day's earlier ones, as the count screen always said,
+      // so re-counting settles it — there is no disagreement left to name.
+      //
+      // What the latest count corrected (v2.34.0) — or, for a count from before
+      // corrections began, what was used between the last two counts.
+      (countCorrectionText(s.product)
+        ? '<div class="st-sub">' + esc(countCorrectionText(s.product)) + '</div>'
+        : (usedBetweenText(s.product)
+          ? '<div class="st-sub">' + esc(usedBetweenText(s.product)) + '</div>'
+          : '')) +
       (s.reorder_at > 0 ? '<div class="st-sub">Buy more at ' + esc(qtyWithUnit(s.reorder_at, s.unit)) + ' or less.</div>' : '') +
       // How long it lasts at the rate it is actually being opened (v2.10.2) —
       // the figure the fixed reorder point cannot know.
@@ -8956,8 +9130,14 @@ function saveStockCountNow(product){
   persistState();
   countingProduct = ''; countDraft = ''; countDateDraft = '';
   renderIbapa();
-  toast(p + ': counted ' + qtyWithUnit(qty, stockUnitOf(p)) +
-    (when === todayStr() ? '' : ' on ' + fmtShort(when)) + '. That is the new starting figure.');
+  // What the count corrected (v2.34.0): the difference goes into Supplies used.
+  const corr = countCorrectionsFor(p).filter(k => k.date === when).pop();
+  const unit = stockUnitOf(p);
+  toast(p + ': counted ' + qtyWithUnit(qty, unit) +
+    (when === todayStr() ? '' : ' on ' + fmtShort(when)) + '. ' +
+    (!corr || !corr.qty ? 'That is the new starting figure.'
+      : corr.qty > 0 ? qtyWithUnit(corr.qty, unit) + ' less than expected — added to Supplies used.'
+      : qtyWithUnit(-corr.qty, unit) + ' more than expected — taken off Supplies used.'));
   drainQueue();
 }
 

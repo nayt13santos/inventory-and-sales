@@ -259,7 +259,11 @@ return {
   // v2.14.0: what was used between two counts — measured, not remembered.
   countsFor, usedBetweenCounts, usedBetweenText,
   // v2.14.1: the night the catch-up lands on, including a cutoff that has ended.
-  catchUpTarget, catchLandsText, sameDayCountClash,
+  catchUpTarget, catchLandsText,
+  // v2.34.0: a count correction is supplies used; one count per day.
+  effectiveCountsFor, countCorrectionsFor, countCorrectionsIn, countCorrectionText,
+  get countCorrectionFrom(){ return COUNT_CORRECTION_FROM; },
+  set countCorrectionFrom(v){ COUNT_CORRECTION_FROM = v; },
   // v2.16.0: supplies in two lines — major is opened, minor is the daily buying.
   suppliesSplit,
   // v2.17.0: the Expenses screen can be stepped back to a cutoff that has ended,
@@ -7268,52 +7272,28 @@ test("HIS SHEET, 2026-09-01: the catch-up must not double what it filled (v2.14.
     'a saved fill is history and is not taken back off');
 });
 
-test("HIS SHEET: two counts on one day that disagree are NAMED (v2.14.2)", () => {
-  // Also from his sheet: Bonito counted 2 and then 0 on 2026-08-31, five seconds
-  // apart. The app takes the later — deterministic and right — but said nothing,
-  // so any figure built on the 0 looked unexplained.
+test("HIS SHEET: a re-count of the same day REPLACES it, so nothing warns (v2.34.0)", () => {
+  // PIN TURNED, owner-directed (2026-12-16): "its corrected now, i need to clear
+  // up those warnings". v2.14.2 named two disagreeing counts on one day (his
+  // Bonito 2 then 0 on Aug 31; his Mayo 2, 3, 2 on Dec 16) and the warning
+  // could never be cleared, because a re-count only added a third row. The
+  // newer count for a day now REPLACES that day's earlier ones — the rule the
+  // baseline always followed and the count screen always promised — and the
+  // warning is retired. The latest count is still the one used.
   const app = loadClient();
   app.applyBootstrap(F.boot);
-  const P = 'Bonito';
-  const it = app.state.stockItems.find(x => x.product === P) ||
-    (app.state.stockItems.push({ product: P, unit: 'Bag', active: true, sort: 9 }),
-     app.state.stockItems[app.state.stockItems.length - 1]);
-  it.unit = 'Bag';
+  const P = 'Japanese Mayo';
   for (const k in app.state.stockCounts) delete app.state.stockCounts[k];
-
-  // One count: nothing to say.
-  app.state.stockCounts['2026-08-31'] = [
-    { date: '2026-08-31', product: P, counted_qty: 2, entry_id: 'b1', updated_at: '2026-08-31 23:57:33' }
+  app.state.stockCounts['2026-12-16'] = [
+    { date: '2026-12-16', product: P, counted_qty: 2, entry_id: 'm1', updated_at: '2026-12-16 00:52:43' },
+    { date: '2026-12-16', product: P, counted_qty: 3, entry_id: 'm2', updated_at: '2026-12-16 00:52:56' },
+    { date: '2026-12-16', product: P, counted_qty: 2, entry_id: 'm3', updated_at: '2026-12-16 01:58:24' }
   ];
-  assert.strictEqual(app.sameDayCountClash(P), '', 'a single count is not a disagreement');
-
-  // His exact pair.
-  app.state.stockCounts['2026-08-31'].push(
-    { date: '2026-08-31', product: P, counted_qty: 0, entry_id: 'b2', updated_at: '2026-08-31 23:57:38' });
-  const said = app.sameDayCountClash(P);
-  assert.match(said, /2 counts for August 31 .* that do not agree/);
-  // Both figures appear; the order follows newest-first, which is not something
-  // worth pinning — that they are BOTH shown is.
-  assert.ok(/2 Bags/.test(said) && /0 Bags/.test(said),
-    'both figures, so he can see which is which: ' + said);
-  assert.match(said, /entered LAST is the one used — 0 Bags/, 'and which one the app is using');
-  assert.match(said, /count it again/, 'with what to do if that is wrong');
-
-  // THE SAME figure twice is not a disagreement — a replayed save must not nag.
-  for (const k in app.state.stockCounts) delete app.state.stockCounts[k];
-  app.state.stockCounts['2026-08-31'] = [
-    { date: '2026-08-31', product: P, counted_qty: 2, entry_id: 'b1', updated_at: '2026-08-31 23:57:33' },
-    { date: '2026-08-31', product: P, counted_qty: 2, entry_id: 'b2', updated_at: '2026-08-31 23:57:38' }
-  ];
-  assert.strictEqual(app.sameDayCountClash(P), '', 'the same figure twice says nothing');
-
-  // Counts on DIFFERENT days are the ordinary case and say nothing either.
-  for (const k in app.state.stockCounts) delete app.state.stockCounts[k];
-  app.state.stockCounts['2026-08-15'] = [
-    { date: '2026-08-15', product: P, counted_qty: 1, entry_id: 'a', updated_at: '' }];
-  app.state.stockCounts['2026-08-31'] = [
-    { date: '2026-08-31', product: P, counted_qty: 0, entry_id: 'b', updated_at: '' }];
-  assert.strictEqual(app.sameDayCountClash(P), '');
+  assert.strictEqual(typeof app.sameDayCountClash, 'undefined', 'the warning is retired');
+  const eff = app.effectiveCountsFor(P);
+  assert.strictEqual(eff.length, 1, 'one count per day');
+  assert.strictEqual(eff[0].entry_id, 'm3', 'the newest replaces the others');
+  assert.strictEqual(app.usedBetweenCounts(P), null, 'one day counted is not a span');
 });
 
 test("HIS SHEET: no unit cost anywhere is not 'nothing was used' (v2.14.2)", () => {
@@ -11397,6 +11377,74 @@ atest('a throw on the FAILURE path cannot jam sync forever (v2.9.3)', async () =
 });
 
 // ---------------------------------------------------------------------------
+test("SEAM v2.34.0: a count correction is the SAME supplies used on the phone and the sheet", () => {
+  // Owner, 2026-12-16: "when i corrected the amount, it should add up to the
+  // used supplies, i dont want it to just vanish." Fixed clock 2026-08-01, so
+  // the phone's window starts 2026-05-03 and corrections are moved to April.
+  const S = loadServer();
+  S.ctx.COUNT_CORRECTION_FROM = '2026-04-01';
+  const send = (action, payload) => {
+    const r = post(S.ctx, { token: S.token, action, payload });
+    assert.strictEqual(r.ok, true, action + ': ' + r.error);
+    return r;
+  };
+  const day = (date, stock, id) => send('saveDay', { date, counts: [], stock, entryId: id });
+  // Aonori: reference INSIDE the window. 10 + 4 − 3 = 11 expected, a typo of 2
+  // replaced by a recount of 8 → 3 short.
+  send('saveStockCount', { date: '2026-07-05', product: 'Aonori', qty: 10, entryId: 'a1' });
+  send('saveStockDelivery', { date: '2026-07-08', product: 'Aonori', qty: 4, entryId: 'a2' });
+  day('2026-07-09', [{ product: 'Aonori', qty: 3 }], 'a3');
+  send('saveStockCount', { date: '2026-07-12', product: 'Aonori', qty: 2, entryId: 'a4' });
+  send('saveStockCount', { date: '2026-07-12', product: 'Aonori', qty: 8, entryId: 'a5' });
+  // Bonito: reference BEFORE the window (his Mayo case — Aug 31 behind a
+  // 90-day window). 5 + 2 − 1 = 6 expected; 3 counted → 3 short.
+  send('saveStockCount', { date: '2026-04-20', product: 'Bonito', qty: 5, entryId: 'b1' });
+  send('saveStockDelivery', { date: '2026-04-25', product: 'Bonito', qty: 2, entryId: 'b2' });
+  day('2026-05-10', [{ product: 'Bonito', qty: 1 }], 'b3');
+  send('saveStockCount', { date: '2026-07-14', product: 'Bonito', qty: 3, entryId: 'b4' });
+  // Mayo: MORE on the shelf than expected → comes OFF. 4 − 2 = 2 expected, 3 counted.
+  send('saveStockCount', { date: '2026-07-01', product: 'Japanese Mayo', qty: 4, entryId: 'm1' });
+  day('2026-07-03', [{ product: 'Japanese Mayo', qty: 2 }], 'm2');
+  send('saveStockCount', { date: '2026-07-10', product: 'Japanese Mayo', qty: 3, entryId: 'm3' });
+
+  const PER = { start: '2026-07-01', end: '2026-07-15' };
+  const serverUsed = () => send('cutoff', { start: PER.start, end: PER.end, dryRun: true }).data.figures.supplies_used;
+  const boot = send('bootstrap', {}).data;
+  const cost = n => boot.stockItems.find(x => x.product === n).unit_cost;
+  const want = (3 + 3) * cost('Aonori') + 3 * cost('Bonito') + (2 - 1) * cost('Japanese Mayo');
+  assert.strictEqual(serverUsed(), want, 'Aonori logged 3 + 3 found; Bonito 3 found; Mayo logged 2 − 1 found');
+
+  // The pre-window reference rides on the row, carried to the window's edge.
+  const b4 = boot.stockCounts.find(c => c.entry_id === 'b4');
+  assert.deepStrictEqual([b4.ref_date, b4.expected_qty, b4.expected_before], ['2026-04-20', 6, 7]);
+
+  const app = loadClient();
+  app.countCorrectionFrom = '2026-04-01';
+  app.applyBootstrap(boot);
+  assert.strictEqual(app.computeCutoff(PER).suppliesUsed, serverUsed(), 'the phone agrees to the centavo');
+  const row = app.computeCutoff(PER).suppliesUsedRows.find(r => r.product === 'Bonito');
+  assert.strictEqual(row.corrected, 3, 'and names what the count added');
+  assert.match(app.countCorrectionText('Bonito'), /expected 6 .*The missing 3 .* added to Supplies used/);
+  assert.match(app.countCorrectionText('Japanese Mayo'), /extra 1 .* comes off Supplies used/);
+
+  // A LOCAL fix inside the window moves the correction at once, before any sync:
+  // the May 10 night really opened 2, so the count is only 2 short now.
+  app.state.stockUsage['2026-05-10'] = [{ date: '2026-05-10', product: 'Bonito', qty: 2, entry_id: 'x', updated_at: '' }];
+  assert.strictEqual(app.countCorrectionsFor('Bonito').pop().qty, 2);
+  day('2026-05-10', [{ product: 'Bonito', qty: 2 }], 'b3');
+  assert.strictEqual(app.computeCutoff(PER).suppliesUsed, serverUsed(), 'and still agrees once it lands');
+
+  // A count NOT YET SYNCED, whose reference is the server's pre-window baseline.
+  send('saveStockCount', { date: '2026-04-22', product: 'Togarashi', qty: 4, entryId: 't1' });
+  const app2 = loadClient();
+  app2.countCorrectionFrom = '2026-04-01';
+  app2.applyBootstrap(send('bootstrap', {}).data);
+  app2.applyLocalStockCount({ date: '2026-07-13', product: 'Togarashi', qty: 1, entryId: 't2' });
+  assert.strictEqual(app2.countCorrectionsFor('Togarashi').pop().qty, 3, '4 at the baseline, 1 left');
+  send('saveStockCount', { date: '2026-07-13', product: 'Togarashi', qty: 1, entryId: 't2' });
+  assert.strictEqual(app2.computeCutoff(PER).suppliesUsed, serverUsed(), 'unsynced and synced agree');
+});
+
 // The async race tests run through the REAL drainQueue/doBootstrap promises,
 // so they are awaited in order here — and the summary waits for them.
 (async () => {

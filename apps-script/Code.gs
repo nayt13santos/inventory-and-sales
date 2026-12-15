@@ -282,7 +282,7 @@
  *     need to be for a chosen nightly take and writes NOTHING.
  */
 
-var VERSION = '2.32.0';
+var VERSION = '2.34.0';
 var TZ = 'Asia/Manila';
 
 // ---------------------------------------------------------------------------
@@ -695,7 +695,11 @@ function apiBootstrap(ss, settings) {
     // counted, and at what price, rather than inferring either.
     counts: readCounts(ss, priceInfo.map).filter(inWindow),
     stockUsage: usageAll.filter(inWindow),
-    stockCounts: countsAll.filter(inWindow),
+    // Each count carries what its correction is measured against (v2.34.0),
+    // so the phone can price a count correction whose earlier count is older
+    // than the window it holds.
+    stockCounts: countsWithRefs(countsAll.filter(inWindow),
+      countCorrections(readStockItems(ss).list, expensesAll, usageAll, countsAll, deliveriesAll, since)),
     // Goods that ARRIVED (v2.6.0) — quantities only, never money. Windowed like
     // usage: the phone adds these to delivered_before for its own on-hand.
     stockDeliveries: deliveriesAll.filter(inWindow),
@@ -2084,7 +2088,11 @@ function apiRange(ss, settings, payload) {
     // Same row shape as bootstrap, `in_cutoff` snapshot included.
     counts: readCounts(ss, readPrices(ss).map).filter(inRange),
     stockUsage: readStockUsage(ss).filter(inRange),
-    stockCounts: readStockCounts(ss).filter(inRange),
+    stockCounts: (function () {
+      var all = readStockCounts(ss);
+      return countsWithRefs(all.filter(inRange), countCorrections(readStockItems(ss).list,
+        readExpenses(ss), readStockUsage(ss), all, readStockDeliveries(ss)));
+    })(),
     expenses: readExpenses(ss).filter(inRange)
   };
 }
@@ -2264,6 +2272,17 @@ function apiCutoff(ss, settings, payload, dryRun) {
     var uc = usableCost(u.unit_cost) ? u.unit_cost : costOf[name.toLowerCase()];
     if (usableCost(uc)) suppliesUsed += q * asNum(uc);
     else unpricedProducts[name] = true;
+  });
+  /* COUNT CORRECTIONS (v2.34.0): the gap a stocktake found between what the
+     app expected and what was really on the shelf, dated in this period, at the
+     unit cost on file. Positive adds (opened, never logged); negative takes off
+     (logged, never opened). See countCorrections. */
+  countCorrections(stockList, readExpenses(ss), readStockUsage(ss), readStockCounts(ss),
+    readStockDeliveries(ss)).list.forEach(function (k) {
+    if (!inPeriod(k) || !k.qty) return;
+    var uc = costOf[asStr(k.product).toLowerCase()];
+    if (usableCost(uc)) suppliesUsed += k.qty * asNum(uc);
+    else unpricedProducts[k.product] = true;
   });
   var suppliesUsedUnpriced = Object.keys(unpricedProducts).length;
   suppliesUsed = round2(suppliesUsed);
@@ -3849,6 +3868,119 @@ function stockStatusFor(items, ss, expensesAll, usageAll, countsAll, deliveriesA
     };
   });
   return out;
+}
+
+/* ============================================================
+   A COUNT CORRECTION IS SUPPLIES USED (v2.34.0)
+   ------------------------------------------------------------
+   Owner, 2026-12-16: "when i corrected the amount, it should add up to the used
+   supplies, i dont want it to just vanish."
+
+   A stocktake RE-BASELINES on hand, so the gap between what the app expected
+   and what is really on the shelf used to disappear: it never reached
+   "Supplies used (opened)". It is now part of it, worked out from the counts
+   themselves rather than written anywhere, so it cannot double, cannot be
+   wiped by re-saving a night, and moves the moment a count is corrected:
+
+       expected   = previous count + delivered after it − logged as opened after
+                    it, up to and including the count's own day
+       correction = expected − counted
+
+   Positive: less on the shelf than expected — opened and never logged, so it
+   ADDS to Supplies used. Negative (owner's choice, same day): more on the shelf
+   than expected — logged as opened but not, so it COMES OFF Supplies used.
+   It lands in the cutoff the count is DATED in, priced at the unit cost on file.
+
+   ONE COUNT PER DAY. A newer count for a date REPLACES that date's earlier ones
+   (latest updated_at wins — the rule the baseline already followed). The older
+   rows stay in the sheet but say nothing, so re-counting a day settles it.
+
+   FROM COUNT_CORRECTION_FROM ON. Earlier counts were reconciled by hand with
+   the catch-up (v2.13.1) at the owner's instruction, and their cutoffs are
+   settled; this does not restate them. A count with nothing before it to
+   compare against — no earlier count and no dated opening figure — corrects
+   nothing: blank is never zero.
+   ============================================================ */
+var COUNT_CORRECTION_FROM = '2026-12-16';
+
+/** One count per (product, date): the latest by updated_at. product -> rows,
+ *  oldest date first. */
+function effectiveCountsByProduct(countsAll) {
+  var best = Object.create(null);
+  (countsAll || []).forEach(function (c) {
+    if (!c.product || !c.date) return;
+    var k = c.product + '\u0000' + c.date;
+    if (!best[k] || c.updated_at >= best[k].updated_at) best[k] = c;
+  });
+  var out = Object.create(null);
+  Object.keys(best).forEach(function (k) {
+    var c = best[k];
+    (out[c.product] = out[c.product] || []).push(c);
+  });
+  Object.keys(out).forEach(function (p) {
+    out[p].sort(function (a, b) { return a.date < b.date ? -1 : (a.date > b.date ? 1 : 0); });
+  });
+  return out;
+}
+
+/** Every correction the counts make, over the WHOLE history: one row per
+ *  effective count dated on or after COUNT_CORRECTION_FROM that has something
+ *  to compare against. `since` (optional) also reports `expected_before` — the
+ *  reference plus only the movements STRICTLY BEFORE it — for a reference dated
+ *  before it, so a phone that holds rows from `since` on can finish the sum
+ *  with its own rows (the delivered_before / used_before pattern, v2.5.1).
+ *  Returns { list: [...], byKey: product+'\0'+date -> row }. */
+function countCorrections(items, expensesAll, usageAll, countsAll, deliveriesAll, since) {
+  var eff = effectiveCountsByProduct(countsAll);
+  var list = [], byKey = Object.create(null);
+  (items || []).forEach(function (it) {
+    var product = it.product;
+    var rows = eff[product] || [];
+    rows.forEach(function (c, i) {
+      if (c.date < COUNT_CORRECTION_FROM) return;
+      var ref = null;
+      if (i > 0) ref = { date: rows[i - 1].date, qty: asNum(rows[i - 1].counted_qty) };
+      else if (asStr(it.opening_date) && asStr(it.opening_date) < c.date) {
+        ref = { date: asStr(it.opening_date), qty: asNum(it.opening_qty) };
+      }
+      if (!ref) return;
+      var inSpan = function (d) { return d > ref.date && d <= c.date; };
+      var expected = ref.qty, before = ref.qty;
+      var move = function (d, q) {
+        if (!inSpan(d)) return;
+        expected += q;
+        if (since && d < since) before += q;
+      };
+      (expensesAll || []).forEach(function (x) { if (x.stock_product === product) move(x.date, asNum(x.stock_qty)); });
+      (deliveriesAll || []).forEach(function (a) { if (a.product === product) move(a.date, asNum(a.qty)); });
+      (usageAll || []).forEach(function (u) { if (u.product === product) move(u.date, -asNum(u.qty)); });
+      expected = round2(expected);
+      var row = {
+        date: c.date, product: product, ref_date: ref.date,
+        expected_qty: expected, counted_qty: round2(asNum(c.counted_qty)),
+        qty: round2(expected - asNum(c.counted_qty)),
+        expected_before: (since && ref.date < since) ? round2(before) : ''
+      };
+      list.push(row);
+      byKey[product + '\u0000' + c.date] = row;
+    });
+  });
+  return { list: list, byKey: byKey };
+}
+
+/** Count rows as shipped: each carries what its correction was measured
+ *  against (ref_date, expected_qty, and — for a reference older than `since` —
+ *  expected_before), or '' for all three when it corrects nothing. */
+function countsWithRefs(rows, corr) {
+  return rows.map(function (c) {
+    var k = corr.byKey[c.product + '\u0000' + c.date];
+    var o = {};
+    for (var f in c) o[f] = c[f];
+    o.ref_date = k ? k.ref_date : '';
+    o.expected_qty = k ? k.expected_qty : '';
+    o.expected_before = k ? k.expected_before : '';
+    return o;
+  });
 }
 
 /** Stock items with their computed ledger figures attached — the shape

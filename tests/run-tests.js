@@ -924,8 +924,8 @@ test('invalid token rejected; doGet ping needs no token', () => {
   // both the ping and the More screen report it, and it is the only way anyone
   // can answer "is the sheet running the new code yet?" — which matters here
   // because the deploy is automatic while setupSheet() is run by hand.
-  assert.strictEqual(g.data.version, '2.32.0', 'VERSION was not bumped for this release');
-  assert.strictEqual(post(ctx, { token, action: 'ping', payload: {} }).data.version, '2.32.0');
+  assert.strictEqual(g.data.version, '2.34.0', 'VERSION was not bumped for this release');
+  assert.strictEqual(post(ctx, { token, action: 'ping', payload: {} }).data.version, '2.34.0');
 });
 
 // ---------------------------------------------------------------------------
@@ -6633,6 +6633,110 @@ test('photo_url: the tracker stores the link and gains NOTHING else', () => {
   assert.match(junk.error, /not a web address the sheet can store/);
   assert.match(junk.error, /Save the night without the photo and it will be kept as usual/);
   assert.strictEqual(log.slice(1).some(r => r[0] === '2026-07-28'), false, 'and the day was not saved');
+});
+
+// ---------------------------------------------------------------------------
+console.log('\n--- 27. v2.34.0: a count correction IS supplies used ---');
+
+/** A setup whose corrections start early enough for the fixture clock (the
+ *  live constant is 2026-12-16, after every date the API accepts here). */
+function correctingSetup(from) {
+  const s = freshSetup();
+  s.ctx.COUNT_CORRECTION_FROM = from || '2026-07-01';
+  return s;
+}
+function countStock(ctx, token, date, product, qty, id) {
+  const r = post(ctx, { token, action: 'saveStockCount', payload: { date, product, qty, entryId: id } });
+  assert.strictEqual(r.ok, true, r.error);
+}
+function cutoffFigures(ctx, token, start, end) {
+  const r = post(ctx, { token, action: 'cutoff', payload: { start, end, dryRun: true } });
+  assert.strictEqual(r.ok, true, r.error);
+  return r.data.figures;
+}
+
+test('owner 2026-12-16: a count LOWER than expected adds the gap to Supplies used', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  assert.ok(uc > 0, 'precondition: a cost on file');
+  countStock(ctx, token, '2026-07-05', P, 10, 'c-ref');           // the reference
+  deliver(ctx, token, '2026-07-08', P, 4, 0, 'c-del');
+  useStock(ctx, token, '2026-07-09', P, 3, 'c-use');               // logged: 3
+  // Expected 10 + 4 − 3 = 11. He finds 8: 3 were opened and never logged.
+  countStock(ctx, token, '2026-07-12', P, 8, 'c-low');
+  const f = cutoffFigures(ctx, token, '2026-07-01', '2026-07-15');
+  assert.strictEqual(f.supplies_used, (3 + 3) * uc, 'logged 3 + the 3 the count found');
+  assert.strictEqual(f.total,
+    f.mama + f.split + f.supplies_minor + f.supplies_used + f.salary + f.electric + f.remaining,
+    'the identity still holds');
+  // On hand is untouched by this: the count is still the figure.
+  assert.strictEqual(onHand(ctx, token, P).on_hand, 8);
+});
+
+test('owner 2026-12-16: a count HIGHER than expected takes the extra off Supplies used', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  countStock(ctx, token, '2026-07-05', P, 10, 'h-ref');
+  useStock(ctx, token, '2026-07-09', P, 3, 'h-use');               // expected 7
+  countStock(ctx, token, '2026-07-12', P, 8, 'h-high');            // one was never opened
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, (3 - 1) * uc);
+});
+
+test('a re-count of the same day REPLACES it — only the newest count corrects', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  countStock(ctx, token, '2026-07-05', P, 10, 'r-ref');
+  useStock(ctx, token, '2026-07-09', P, 3, 'r-use');               // expected 7
+  countStock(ctx, token, '2026-07-12', P, 2, 'r-1');               // typo: +5
+  countStock(ctx, token, '2026-07-12', P, 6, 'r-2');               // recount: +1
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, (3 + 1) * uc,
+    'the typo is gone, not added on top');
+  // And the bootstrap row says what it was measured against.
+  const boot = post(ctx, { token, action: 'bootstrap', payload: {} });
+  const rows = boot.data.stockCounts.filter(c => c.product === P && c.date === '2026-07-12');
+  assert.ok(rows.length === 2 && rows.every(c => c.ref_date === '2026-07-05' && c.expected_qty === 7));
+  assert.ok(rows.every(c => c.expected_before === ''), 'a reference inside the window needs no carry');
+});
+
+test('a correction lands in the cutoff the count is DATED in, not where the gap began', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  countStock(ctx, token, '2026-07-05', P, 10, 'x-ref');
+  countStock(ctx, token, '2026-07-20', P, 7, 'x-late');            // 3 short, found on the 20th
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, 0);
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-16', '2026-07-31').supplies_used, 3 * uc);
+});
+
+test('counts before COUNT_CORRECTION_FROM, and a first count with nothing to compare, correct nothing', () => {
+  const { ctx, token } = correctingSetup('2026-07-10');
+  const P = 'Aonori';
+  countStock(ctx, token, '2026-07-05', P, 10, 'b-1');              // before FROM, and the first
+  countStock(ctx, token, '2026-07-08', P, 4, 'b-2');               // before FROM: settled, untouched
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, 0);
+  // A product counted for the first time ever, after FROM, has no reference:
+  // blank is never zero, so its first count is not "everything was opened".
+  countStock(ctx, token, '2026-07-12', 'Togarashi', 0, 'b-3');
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, 0);
+});
+
+test('a product with no cost on file is counted as unpriced, never costed at nothing', () => {
+  const { ctx, ss, token } = correctingSetup();
+  const P = 'Aonori';
+  // Blank Aonori's unit_cost in the sheet.
+  const sh = ss.getSheetByName('StockItems');
+  const vals = sh.getDataRange().getValues();
+  const col = vals[0].indexOf('unit_cost');
+  const row = vals.findIndex(r => r[0] === P);
+  sh.getRange(row + 1, col + 1).setValue('');
+  countStock(ctx, token, '2026-07-05', P, 10, 'u-ref');
+  countStock(ctx, token, '2026-07-12', P, 8, 'u-low');
+  const f = cutoffFigures(ctx, token, '2026-07-01', '2026-07-15');
+  assert.strictEqual(f.supplies_used, 0);
+  assert.strictEqual(f.supplies_used_unpriced, 1, 'named as unpriced');
 });
 
 // ---------------------------------------------------------------------------
