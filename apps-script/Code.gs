@@ -282,7 +282,7 @@
  *     need to be for a chosen nightly take and writes NOTHING.
  */
 
-var VERSION = '2.34.0';
+var VERSION = '2.34.1';
 var TZ = 'Asia/Manila';
 
 // ---------------------------------------------------------------------------
@@ -399,7 +399,10 @@ var SCHEMA = [
   { name: TAB.STOCK_USAGE, headers: ['date', 'product', 'qty', 'entry_id', 'updated_at', 'unit_cost', 'entered_by'], textCols: ['date', 'updated_at', 'entered_by'] },
   // A physical stocktake. It BECOMES the new baseline, which is what stops
   // estimation drift (spoilage, breakage, miscounts) accumulating forever.
-  { name: TAB.STOCK_COUNTS, headers: ['date', 'product', 'counted_qty', 'entry_id', 'updated_at', 'entered_by'], textCols: ['date', 'updated_at', 'entered_by'] },
+  // unit_cost (v2.34.1): the cost on file when the count was saved, so the
+  // correction it makes keeps its price when a cost is edited later — the same
+  // snapshot StockUsage carries. Blank on older rows: priced at today's cost.
+  { name: TAB.STOCK_COUNTS, headers: ['date', 'product', 'counted_qty', 'entry_id', 'updated_at', 'entered_by', 'unit_cost'], textCols: ['date', 'updated_at', 'entered_by'] },
   // Goods ARRIVING, with no money anywhere near them (v2.6.0 — owner,
   // 2026-08-11: "supplies adding must be separate… it's not paid yet"). His
   // suppliers deliver on credit, so goods arriving and money leaving are two
@@ -1476,9 +1479,12 @@ function apiSaveStockCount(ss, payload) {
   wholeUnitsOrThrow(qty, payload.qty, product);
 
   // Upsert by entry_id: replaying the same queued mutation rewrites its row.
+  var ucNow = readStockItems(ss).map[product].unit_cost;
   upsertRows(ss, TAB.STOCK_COUNTS, [{
     date: date, product: product, counted_qty: qty,
-    entry_id: entryId, updated_at: nowStamp(), entered_by: asStr(payload.enteredBy)
+    entry_id: entryId, updated_at: nowStamp(), entered_by: asStr(payload.enteredBy),
+    // The cost on file NOW (v2.34.1), so this count's correction keeps its price.
+    unit_cost: usableCost(ucNow) ? asNum(ucNow) : ''
   }], ['entry_id']);
 
   // The figure the phone should now show. Recomputed from the sheet rather than
@@ -2280,7 +2286,8 @@ function apiCutoff(ss, settings, payload, dryRun) {
   countCorrections(stockList, readExpenses(ss), readStockUsage(ss), readStockCounts(ss),
     readStockDeliveries(ss)).list.forEach(function (k) {
     if (!inPeriod(k) || !k.qty) return;
-    var uc = costOf[asStr(k.product).toLowerCase()];
+    // At the cost saved with the count (v2.34.1), else the cost on file now.
+    var uc = usableCost(k.unit_cost) ? k.unit_cost : costOf[asStr(k.product).toLowerCase()];
     if (usableCost(uc)) suppliesUsed += k.qty * asNum(uc);
     else unpricedProducts[k.product] = true;
   });
@@ -2685,6 +2692,22 @@ function apiCosting(ss, settings, payload) {
     }
     stockCost += qty * asNum(it.unit_cost);
   });
+  /* COUNT CORRECTIONS (v2.34.1): the same stock the cutoff counts as used, so
+     the two screens tell one story about a fortnight. Priced exactly as
+     apiCutoff prices them: the cost saved with the count, else the cost on file. */
+  countCorrections(items.list, readExpenses(ss), readStockUsage(ss), readStockCounts(ss),
+    readStockDeliveries(ss)).list.forEach(function (k) {
+    if (!inPeriod(k) || !k.qty) return;
+    var it = itemByName[lower(k.product)];
+    var uc = usableCost(k.unit_cost) ? k.unit_cost : (it ? it.unit_cost : '');
+    if (!usableCost(uc)) {
+      var name = it ? it.product : asStr(k.product);
+      if (unpricedStock[name] === undefined) { unpricedStock[name] = 0; unpricedStockOrder.push(name); }
+      unpricedStock[name] += k.qty;
+      return;
+    }
+    stockCost += k.qty * asNum(uc);
+  });
 
   // --- Money out: Supplies + Octopus, less every purchase this ledger ALREADY
   // prices per unit. Getting this wrong is the worst thing the screen can do,
@@ -3060,10 +3083,13 @@ function minorVal(f) {
 }
 
 function usedVal(f) {
-  var used = asNum(f.supplies_used);
+  var used = round2(asNum(f.supplies_used));
   var unpriced = asNum(f.supplies_used_unpriced);
-  if (!(used > 0) && !(unpriced > 0)) return '';
-  return (used > 0 ? fmtAmt(used) : '0') +
+  // A NEGATIVE figure is printed too (v2.34.1): a count that found more on the
+  // shelf than was logged takes it off, and Remaining already includes that —
+  // a blank line here would leave the note not adding up to Total.
+  if (used === 0 && !(unpriced > 0)) return '';
+  return (used !== 0 ? fmtAmt(used) : '0') +
     (unpriced > 0 ? ' + ' + unpriced + ' with no cost set' : '');
 }
 
@@ -3630,7 +3656,8 @@ function readStockCounts(ss) {
       product: asStr(cellOf(r, t, 'product')),
       counted_qty: asNum(cellOf(r, t, 'counted_qty')),
       entry_id: asStr(cellOf(r, t, 'entry_id')),
-      updated_at: asStr(cellOf(r, t, 'updated_at'))
+      updated_at: asStr(cellOf(r, t, 'updated_at')),
+      unit_cost: costCell(cellOf(r, t, 'unit_cost'))
     });
   }
   return out;
@@ -3959,6 +3986,7 @@ function countCorrections(items, expensesAll, usageAll, countsAll, deliveriesAll
         date: c.date, product: product, ref_date: ref.date,
         expected_qty: expected, counted_qty: round2(asNum(c.counted_qty)),
         qty: round2(expected - asNum(c.counted_qty)),
+        unit_cost: usableCost(c.unit_cost) ? asNum(c.unit_cost) : '',
         expected_before: (since && ref.date < since) ? round2(before) : ''
       };
       list.push(row);

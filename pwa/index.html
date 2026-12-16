@@ -728,7 +728,7 @@ body:has(#panel-gastos:not([hidden]) .expense-actions) #toast{ bottom:calc(166px
    localStorage keys: state_v1 (bootstrap mirror), queue_v1
    (mutation queue), config_v1 (API url/token/sheet link).
    ============================================================ */
-const APP_VERSION = '2.34.0';
+const APP_VERSION = '2.34.1';
 
 const store = {
   read(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } },
@@ -1091,7 +1091,10 @@ function normStockCount(s, key){
     // Kept '' when absent — blank is never zero — and only these three.
     ref_date: isDateStr(pick(s, 'ref_date', 'refDate')) ? txt(pick(s, 'ref_date', 'refDate')) : '',
     expected_qty: numOrBlank(pick(s, 'expected_qty', 'expectedQty')),
-    expected_before: numOrBlank(pick(s, 'expected_before', 'expectedBefore'))
+    expected_before: numOrBlank(pick(s, 'expected_before', 'expectedBefore')),
+    // The cost on file when the count was saved (v2.34.1): its correction is
+    // priced at this, so a later cost edit cannot restate a settled cutoff.
+    unit_cost: usableCostVal(pick(s, 'unit_cost', 'unitCost')) ? num(pick(s, 'unit_cost', 'unitCost')) : ''
   };
 }
 /** A number, or '' for blank / missing / not a number (never 0 by default). */
@@ -1099,6 +1102,24 @@ function numOrBlank(v){
   if (v === '' || v == null) return '';
   const n = Number(v);
   return isFinite(n) ? n : '';
+}
+/* ONE TIMESTAMP FORMAT FOR COUNTS (v2.34.1). The sheet stamps rows in Manila
+   time as "yyyy-MM-dd HH:mm:ss" (nowStamp in Code.gs); this phone used to stamp
+   its own rows as UTC ISO ("…T…Z"). Compared as text, a recount typed between
+   midnight and 8am Manila carried YESTERDAY's UTC date and lost to the earlier
+   count it replaced. Manila has no daylight saving, so +8h is exact. */
+function manilaStamp(ms){
+  return new Date((ms == null ? Date.now() : ms) + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
+}
+/** Any stamp as a comparable Manila "yyyy-MM-dd HH:mm:ss" — an older local
+ *  UTC ISO stamp is converted; anything else is kept as it is. */
+function stampKey(v){
+  const t = txt(v);
+  if (/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(t)){
+    const ms = Date.parse(t);
+    if (isFinite(ms)) return manilaStamp(ms);
+  }
+  return t;
 }
 // CutoffInputs — the ENTERED split for one period. Period-keyed, not date-keyed,
 // so the phone can pre-fill and preview it offline.
@@ -2220,7 +2241,8 @@ function computeCutoff(per){
     const acc = usedRows[name] || (usedRows[name] = { qty: 0, cost: 0, anyUnpriced: false });
     acc.qty += k.qty;
     acc.corrected = r2(num(acc.corrected) + k.qty);
-    const uc = costOnFile(name);
+    // At the cost saved with the count (v2.34.1), else the cost on file now.
+    const uc = usableCostVal(k.unit_cost) ? k.unit_cost : costOnFile(name);
     if (usableCostVal(uc)){ acc.cost += k.qty * num(uc); usedCost += k.qty * num(uc); }
     else acc.anyUnpriced = true;
   }
@@ -2721,11 +2743,13 @@ function noteMinorVal(f){
  *  snake_case figures. */
 function noteUsedVal(f){
   const o = asObj(f);
-  const used = num(pick(o, 'suppliesUsed', 'supplies_used'));
+  const used = r2(num(pick(o, 'suppliesUsed', 'supplies_used')));
   const rawUn = pick(o, 'suppliesUsedUnpriced', 'supplies_used_unpriced');
   const unpriced = Array.isArray(rawUn) ? rawUn.length : num(rawUn);
-  if (!(used > 0) && !(unpriced > 0)) return '';
-  return (used > 0 ? fmt(used) : '0') +
+  // Negative is printed too (v2.34.1), exactly as Code.gs's usedVal: Remaining
+  // already includes it, so a blank line would break the note's sum.
+  if (used === 0 && !(unpriced > 0)) return '';
+  return (used !== 0 ? fmt(used) : '0') +
     (unpriced > 0 ? ' + ' + unpriced + ' with no cost set' : '');
 }
 
@@ -2819,7 +2843,7 @@ function latestStockCount(product){
       const c = asObj(r);
       if (txt(c.product) !== product || !isDateStr(c.date)) continue;
       if (!best || c.date > best.date ||
-          (c.date === best.date && txt(c.updated_at) >= txt(best.updated_at))) best = c;
+          (c.date === best.date && stampKey(c.updated_at) >= stampKey(best.updated_at))) best = c;
     }
   }
   return best;
@@ -2939,7 +2963,7 @@ function effectiveCountsFor(product){
       const c = asObj(r);
       if (txt(c.product) !== txt(product) || !isDateStr(c.date)) continue;
       const cur = best[c.date];
-      if (!cur || txt(c.updated_at) >= txt(cur.updated_at)) best[c.date] = c;
+      if (!cur || stampKey(c.updated_at) >= stampKey(cur.updated_at)) best[c.date] = c;
     }
   }
   return Object.keys(best).sort().reverse().map(d => best[d]);
@@ -2976,9 +3000,17 @@ function countCorrectionsFor(product){
   const win = txt(asObj(state).window_start);
   const it = asObj(asArr(state.stockItems).find(x => isObj(x) && txt(x.product) === txt(product)));
   const out = [];
-  eff.forEach((c, i) => {
-    const date = txt(c.date);
+  eff.forEach((c0, i) => {
+    const date = txt(c0.date);
     if (date < COUNT_CORRECTION_FROM) return;
+    // A recount not yet synced carries no reference (v2.34.1). The reference
+    // does not depend on the figure counted, so it is borrowed from another
+    // row for the same product and day that has one.
+    const c = isDateStr(c0.ref_date) ? c0 : Object.assign({}, c0, (() => {
+      const src = asArr(asObj(state.stockCounts)[date]).map(asObj)
+        .find(r => txt(r.product) === txt(product) && isDateStr(r.ref_date));
+      return src ? { ref_date: src.ref_date, expected_qty: src.expected_qty, expected_before: src.expected_before } : {};
+    })());
     let expected = null, refDate = '';
     const prev = i > 0 ? eff[i - 1] : null;
     const hasNum = v => !(v === '' || v == null) && isFinite(Number(v));
@@ -3007,7 +3039,8 @@ function countCorrectionsFor(product){
     if (expected === null) return;
     expected = r2(expected);
     out.push({ date, product: txt(product), ref_date: refDate, expected,
-               counted: r2(num(c.counted_qty)), qty: r2(expected - num(c.counted_qty)) });
+               counted: r2(num(c.counted_qty)), qty: r2(expected - num(c.counted_qty)),
+               unit_cost: usableCostVal(c.unit_cost) ? num(c.unit_cost) : '' });
   });
   return out;
 }
@@ -3037,7 +3070,7 @@ function countCorrectionText(product){
   if (!latest || txt(latest.date) !== k.date) return '';
   const it = asObj(asArr(state.stockItems).find(x => isObj(x) && txt(x.product) === txt(product)));
   const unit = txt(it.unit);
-  const uc = it.unit_cost;
+  const uc = usableCostVal(k.unit_cost) ? k.unit_cost : it.unit_cost;
   const priced = !(uc === '' || uc == null) && num(uc) > 0;
   const head = 'Your count on ' + fmtShort(k.date) + ': ' + qtyWithUnit(k.counted, unit) +
     ', the app expected ' + qtyWithUnit(k.expected, unit) + '.';
@@ -3808,7 +3841,9 @@ function applyLocalStockCount(p){
   const date = txt(p.date);
   if (!isDateStr(date)) return;
   const row = { date, product:txt(p.product), counted_qty:Math.max(0, num(p.qty)),
-    entry_id:txt(p.entryId), updated_at:new Date().toISOString() };
+    entry_id:txt(p.entryId), updated_at:manilaStamp(),
+    // The same snapshot Code.gs writes (v2.34.1): the cost on file now.
+    unit_cost: costOnFile(p.product) };
   // Upsert by entry_id, across every date: a re-sent count must not become two.
   for (const d in asObj(state.stockCounts)){
     state.stockCounts[d] = asArr(state.stockCounts[d]).filter(r => txt(asObj(r).entry_id) !== row.entry_id);
@@ -8146,8 +8181,8 @@ function stockCutoffHTML(per){
         const c = asObj(r);
         if (txt(c.product) !== product) continue;
         if (!counted || d > counted.date ||
-            (d === counted.date && txt(c.updated_at) >= counted.updated_at)){
-          counted = { date: d, qty: num(c.counted_qty), updated_at: txt(c.updated_at) };
+            (d === counted.date && stampKey(c.updated_at) >= counted.updated_at)){
+          counted = { date: d, qty: num(c.counted_qty), updated_at: stampKey(c.updated_at) };
         }
       }
     }

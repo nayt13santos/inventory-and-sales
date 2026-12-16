@@ -264,6 +264,8 @@ return {
   effectiveCountsFor, countCorrectionsFor, countCorrectionsIn, countCorrectionText,
   get countCorrectionFrom(){ return COUNT_CORRECTION_FROM; },
   set countCorrectionFrom(v){ COUNT_CORRECTION_FROM = v; },
+  // v2.34.1: one stamp format for counts, and a negative opened value in the note.
+  manilaStamp, stampKey, noteUsedVal, latestStockCount,
   // v2.16.0: supplies in two lines — major is opened, minor is the daily buying.
   suppliesSplit,
   // v2.17.0: the Expenses screen can be stepped back to a cutoff that has ended,
@@ -11377,6 +11379,33 @@ atest('a throw on the FAILURE path cannot jam sync forever (v2.9.3)', async () =
 });
 
 // ---------------------------------------------------------------------------
+test("v2.34.1: a recount after midnight REPLACES the earlier count, whatever format each is stamped in", () => {
+  const app = loadClient();
+  assert.strictEqual(app.manilaStamp(Date.parse('2026-12-16T16:40:00.000Z')), '2026-12-17 00:40:00');
+  assert.strictEqual(app.stampKey('2026-12-16T16:40:00.000Z'), '2026-12-17 00:40:00', 'an old UTC stamp is read as Manila');
+  assert.strictEqual(app.stampKey('2026-12-17 00:30:00'), '2026-12-17 00:30:00', 'a sheet stamp is kept');
+  // Synced at 00:30 Manila; re-counted on the phone at 00:40 (an older build's UTC stamp).
+  app.state.stockCounts['2026-12-17'] = [
+    { date: '2026-12-17', product: 'Bonito', counted_qty: 3, entry_id: 's', updated_at: '2026-12-17 00:30:00' },
+    { date: '2026-12-17', product: 'Bonito', counted_qty: 2, entry_id: 'l', updated_at: '2026-12-16T16:40:00.000Z' }];
+  assert.strictEqual(app.effectiveCountsFor('Bonito')[0].entry_id, 'l', 'the later recount wins');
+  assert.strictEqual(app.latestStockCount('Bonito').entry_id, 'l', 'and is the baseline');
+  // New local rows are stamped the way the sheet stamps them.
+  app.applyLocalStockCount({ date: '2026-12-17', product: 'Bonito', qty: 1, entryId: 'n' });
+  const n = app.state.stockCounts['2026-12-17'].find(r => r.entry_id === 'n');
+  assert.match(n.updated_at, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+});
+
+test("v2.34.1: a negative Supplies used prints in the note on BOTH sides, so the note still adds up", () => {
+  const S = loadServer();
+  const app = loadClient();
+  for (const f of [{ supplies_used: -300 }, { supplies_used: -300, supplies_used_unpriced: 1 },
+                   { supplies_used: 240 }, { supplies_used: 0 }, { supplies_used: 0, supplies_used_unpriced: 2 }]){
+    assert.strictEqual(app.noteUsedVal(f), S.ctx.usedVal(f), JSON.stringify(f));
+  }
+  assert.strictEqual(S.ctx.usedVal({ supplies_used: -300 }), '-300');
+});
+
 test("SEAM v2.34.0: a count correction is the SAME supplies used on the phone and the sheet", () => {
   // Owner, 2026-12-16: "when i corrected the amount, it should add up to the
   // used supplies, i dont want it to just vanish." Fixed clock 2026-08-01, so
@@ -11443,6 +11472,18 @@ test("SEAM v2.34.0: a count correction is the SAME supplies used on the phone an
   assert.strictEqual(app2.countCorrectionsFor('Togarashi').pop().qty, 3, '4 at the baseline, 1 left');
   send('saveStockCount', { date: '2026-07-13', product: 'Togarashi', qty: 1, entryId: 't2' });
   assert.strictEqual(app2.computeCutoff(PER).suppliesUsed, serverUsed(), 'unsynced and synced agree');
+
+  // v2.34.1: a RECOUNT of Bonito's July 14 not yet synced — its reference is
+  // before the window, and the new row carries none. It is borrowed from the
+  // synced row of the same day: 5 expected (May 10 now opened 2, above),
+  // 4 counted → 1 short, not nothing.
+  const app3 = loadClient();
+  app3.countCorrectionFrom = '2026-04-01';
+  app3.applyBootstrap(send('bootstrap', {}).data);
+  app3.applyLocalStockCount({ date: '2026-07-14', product: 'Bonito', qty: 4, entryId: 'b5' });
+  assert.strictEqual(app3.countCorrectionsFor('Bonito').pop().qty, 1, 'the recount still corrects');
+  send('saveStockCount', { date: '2026-07-14', product: 'Bonito', qty: 4, entryId: 'b5' });
+  assert.strictEqual(app3.computeCutoff(PER).suppliesUsed, serverUsed(), 'and agrees with the sheet');
 });
 
 // The async race tests run through the REAL drainQueue/doBootstrap promises,

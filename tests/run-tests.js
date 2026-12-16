@@ -924,8 +924,8 @@ test('invalid token rejected; doGet ping needs no token', () => {
   // both the ping and the More screen report it, and it is the only way anyone
   // can answer "is the sheet running the new code yet?" — which matters here
   // because the deploy is automatic while setupSheet() is run by hand.
-  assert.strictEqual(g.data.version, '2.34.0', 'VERSION was not bumped for this release');
-  assert.strictEqual(post(ctx, { token, action: 'ping', payload: {} }).data.version, '2.34.0');
+  assert.strictEqual(g.data.version, '2.34.1', 'VERSION was not bumped for this release');
+  assert.strictEqual(post(ctx, { token, action: 'ping', payload: {} }).data.version, '2.34.1');
 });
 
 // ---------------------------------------------------------------------------
@@ -1119,7 +1119,7 @@ test('setupSheet creates and seeds the stock + cutoff tabs', () => {
     ['date', 'product', 'qty', 'entry_id', 'updated_at', 'unit_cost', 'entered_by'],
     'v2.22.0 cost snapshot, v2.23.0 who saved it');
   assert.deepStrictEqual(ss.getSheetByName('StockCounts').getDataRange().getValues()[0],
-    ['date', 'product', 'counted_qty', 'entry_id', 'updated_at', 'entered_by']);
+    ['date', 'product', 'counted_qty', 'entry_id', 'updated_at', 'entered_by', 'unit_cost']);
   assert.deepStrictEqual(ss.getSheetByName('CutoffInputs').getDataRange().getValues()[0],
     ['start', 'end', 'split_amount', 'entry_id', 'updated_at', 'tin_counted', 'reconciliation_json']);
   // Newly appended/created date + timestamp columns get the plain-text format.
@@ -6737,6 +6737,54 @@ test('a product with no cost on file is counted as unpriced, never costed at not
   const f = cutoffFigures(ctx, token, '2026-07-01', '2026-07-15');
   assert.strictEqual(f.supplies_used, 0);
   assert.strictEqual(f.supplies_used_unpriced, 1, 'named as unpriced');
+});
+
+console.log('\n--- 28. v2.34.1: the review fixes ---');
+
+function setUnitCost(ss, product, v) {
+  const sh = ss.getSheetByName('StockItems');
+  const vals = sh.getDataRange().getValues();
+  const col = vals[0].indexOf('unit_cost');
+  const row = vals.findIndex(r => r[0] === product);
+  sh.getRange(row + 1, col + 1).setValue(v);
+}
+
+test('a NEGATIVE Supplies used prints in the note, so the note still adds up to Total', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  countStock(ctx, token, '2026-07-05', P, 10, 'n-ref');
+  countStock(ctx, token, '2026-07-12', P, 11, 'n-over');           // one more than expected
+  const r = post(ctx, { token, action: 'cutoff', payload: { start: '2026-07-01', end: '2026-07-15', dryRun: true } });
+  assert.strictEqual(r.data.figures.supplies_used, -uc);
+  assert.ok(r.data.note_text.split('\n').indexOf('Supplies used (opened) - -' + uc) !== -1,
+    'the line shows the figure Remaining already includes: ' + r.data.note_text);
+});
+
+test('a correction keeps the cost saved with its count when the cost is edited later', () => {
+  const { ctx, ss, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  countStock(ctx, token, '2026-07-05', P, 10, 'k-ref');
+  countStock(ctx, token, '2026-07-12', P, 8, 'k-low');             // 2 short
+  setUnitCost(ss, P, uc + 50);
+  assert.strictEqual(cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used, 2 * uc,
+    'a settled fortnight keeps its figure');
+  const boot = post(ctx, { token, action: 'bootstrap', payload: {} });
+  assert.strictEqual(boot.data.stockCounts.find(c => c.entry_id === 'k-low').unit_cost, uc, 'the snapshot ships');
+});
+
+test('the Costing screen counts the same corrections the cutoff does', () => {
+  const { ctx, token } = correctingSetup();
+  const P = 'Aonori';
+  const uc = onHand(ctx, token, P).unit_cost;
+  const before = costing(ctx, token, { start: '2026-07-01', end: '2026-07-15' }).data.variable.stock;
+  countStock(ctx, token, '2026-07-05', P, 10, 'q-ref');
+  countStock(ctx, token, '2026-07-12', P, 7, 'q-low');             // 3 short
+  const after = costing(ctx, token, { start: '2026-07-01', end: '2026-07-15' }).data.variable.stock;
+  assert.strictEqual(after - before, 3 * uc);
+  assert.strictEqual(after, cutoffFigures(ctx, token, '2026-07-01', '2026-07-15').supplies_used,
+    'the two screens tell one story');
 });
 
 // ---------------------------------------------------------------------------

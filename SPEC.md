@@ -10,6 +10,28 @@ Locale: Philippines. Timezone **Asia/Manila** everywhere. Currency PHP. Dates ar
 
 ## Business rules (verified against owner's real cutoff notes)
 
+### v2.34.1 — review fixes for count corrections
+
+- **A negative Supplies used prints in the note.** An over-count can make the
+  cutoff's Supplies used negative; Remaining already includes it, so the note
+  line now shows it (`usedVal` / `noteUsedVal`) instead of going blank, and the
+  note still adds up to Total.
+- **A correction keeps its price.** StockCounts gains a `unit_cost` column: the
+  cost on file when the count is saved. A correction is priced at it (else at
+  today's cost, for older rows), so a later cost edit no longer restates a
+  settled cutoff — the v2.22.0 rule usage rows already follow.
+- **One timestamp format for counts.** The phone stamps its own count rows in
+  Manila time, `yyyy-MM-dd HH:mm:ss`, like the sheet, and reads older UTC ISO
+  stamps as Manila when comparing, so a recount after midnight replaces the
+  earlier count of that day.
+- **An unsynced recount keeps its correction.** A recount carries no reference
+  until it syncs; it now borrows the reference from the synced row of the same
+  product and day.
+- **Costing counts corrections.** The Costing screen's stock cost includes the
+  same corrections as the cutoff, so the two screens agree about a fortnight.
+
+App, cache and API 2.34.1.
+
 ### v2.34.0 — a count correction is supplies used; one count per day
 
 Owner, 2026-12-16: "i want to fix the notes in the supplies count, its corrected now, i need to clear up those warnings, but when i corrected the amount, it should add up to the used supplies, i dont want it to just vanish."
